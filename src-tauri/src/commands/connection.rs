@@ -1808,23 +1808,25 @@ async fn test_redis_connection(
     connect_timeout: std::time::Duration,
 ) -> Result<Option<DatabaseConnectionInfo>, String> {
     // Connection tests must exercise the same Redis lifecycle as a saved connection,
-    // including compatibility auth, TLS, and database selection.
-    if config.uses_redis_cluster() {
+    // including compatibility auth, Microsoft Entra ID, TLS, and database selection.
+    let entra_ctx = state.entra_runtime_context().await;
+    let resolved = db::redis_driver::resolve_redis_entra_config(config, connect_timeout, &entra_ctx).await?;
+    if resolved.uses_redis_cluster() {
         let connection =
-            db::redis_driver::RedisConnection::Cluster(state.connect_redis_cluster(tunnel_id, config).await?);
+            db::redis_driver::RedisConnection::Cluster(state.connect_redis_cluster(tunnel_id, &resolved).await?);
         let info = db::redis_driver::database_connection_info(&connection).await.ok();
         drop(connection);
         return Ok(info);
     }
-    if config.uses_redis_sentinel() {
+    if resolved.uses_redis_sentinel() {
         let connection =
-            db::redis_driver::RedisConnection::Direct(state.connect_redis_sentinel(tunnel_id, config).await?);
+            db::redis_driver::RedisConnection::Direct(state.connect_redis_sentinel(tunnel_id, &resolved).await?);
         let info = db::redis_driver::database_connection_info(&connection).await.ok();
         drop(connection);
         return Ok(info);
     }
     let connection = db::redis_driver::RedisConnection::Direct(
-        db::redis_driver::connect_standalone(config, host, port, connect_timeout).await?,
+        db::redis_driver::connect_standalone(&resolved, host, port, connect_timeout).await?,
     );
     let info = db::redis_driver::database_connection_info(&connection).await.ok();
     drop(connection);
@@ -2018,24 +2020,30 @@ async fn test_connection_with_info_impl(
                 | DatabaseType::Gaussdb
                 | DatabaseType::Kwdb
                 | DatabaseType::Questdb
-                | DatabaseType::OpenGauss => match db::postgres::connect(&url, connect_timeout).await {
-                    Ok(pool) => {
-                        // Non-DWS native GaussDB reports its real version only through
-                        // `pg_settings`; surface it in the test result so the connection
-                        // dialog shows the server and hot-patch versions.
-                        if config.db_type == DatabaseType::Gaussdb
-                            && !dbx_core::query::plugin_plan::is_explicit_gaussdb_dws_profile(&config)
-                        {
-                            database_info = Some(
-                                dbx_core::connection::gaussdb_native_database_info(&pool, config.effective_database())
+                | DatabaseType::OpenGauss => {
+                    let entra_ctx = state.entra_runtime_context().await;
+                    match db::postgres::connect_with_entra(&url, connect_timeout, &entra_ctx).await {
+                        Ok(pool) => {
+                            // Non-DWS native GaussDB reports its real version only through
+                            // `pg_settings`; surface it in the test result so the connection
+                            // dialog shows the server and hot-patch versions.
+                            if config.db_type == DatabaseType::Gaussdb
+                                && !dbx_core::query::plugin_plan::is_explicit_gaussdb_dws_profile(&config)
+                            {
+                                database_info = Some(
+                                    dbx_core::connection::gaussdb_native_database_info(
+                                        &pool,
+                                        config.effective_database(),
+                                    )
                                     .await,
-                            );
+                                );
+                            }
+                            pool.close();
+                            Ok("Connection successful".to_string())
                         }
-                        pool.close();
-                        Ok("Connection successful".to_string())
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
-                },
+                }
                 DatabaseType::Sqlite => {
                     match connect_sqlite_from_config_with_state(
                         Some((state.as_ref(), &prepared.stamp)),
@@ -2691,19 +2699,29 @@ async fn connect_db_inner(
             | DatabaseType::Gaussdb
             | DatabaseType::Kwdb
             | DatabaseType::Questdb
-            | DatabaseType::OpenGauss => PoolKind::Postgres(db::postgres::connect(&url, connect_timeout).await?),
+            | DatabaseType::OpenGauss => {
+                let entra_ctx = state.entra_runtime_context().await;
+                PoolKind::Postgres(db::postgres::connect_with_entra(&url, connect_timeout, &entra_ctx).await?)
+            }
             DatabaseType::Sqlite => PoolKind::Sqlite(
                 connect_sqlite_from_config_with_state(Some((state.inner().as_ref(), &prepared.stamp)), &id, &db_config)
                     .await?,
             ),
             DatabaseType::Redis => {
-                let con = if db_config.uses_redis_cluster() {
-                    db::redis_driver::RedisConnection::Cluster(state.connect_redis_cluster(&id, &db_config).await?)
-                } else if db_config.uses_redis_sentinel() {
-                    db::redis_driver::RedisConnection::Direct(state.connect_redis_sentinel(&id, &db_config).await?)
+                let entra_ctx = state.entra_runtime_context().await;
+                let redis_config =
+                    db::redis_driver::resolve_redis_entra_config(&db_config, connect_timeout, &entra_ctx).await?;
+                let con = if redis_config.uses_redis_cluster() {
+                    db::redis_driver::RedisConnection::Cluster(
+                        state.connect_redis_cluster(&id, &redis_config).await?,
+                    )
+                } else if redis_config.uses_redis_sentinel() {
+                    db::redis_driver::RedisConnection::Direct(
+                        state.connect_redis_sentinel(&id, &redis_config).await?,
+                    )
                 } else {
                     db::redis_driver::RedisConnection::Direct(
-                        db::redis_driver::connect_standalone(&db_config, &host, port, connect_timeout).await?,
+                        db::redis_driver::connect_standalone(&redis_config, &host, port, connect_timeout).await?,
                     )
                 };
                 PoolKind::Redis(Arc::new(con))

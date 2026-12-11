@@ -24,6 +24,7 @@ import type { PlDebugBootstrap, PlDebugSessionRef, PlDebugStartIntent, PlDebugOp
 import type { PlDebugInspectRequest, PlDebugInspectResult, PlDebugCompileIntent, PlDebugCompileRef, PlDebugCompileReceipt } from "@/lib/debug/plDebugProtocol";
 import type { SqlStatementSyntaxDialect } from "@/lib/sql/sqlParameters";
 import { HOST_OBSERVATION_EVENT, HOST_OBSERVATION_GAP_EVENT, type PluginHostObservationEvent, type PluginHostObservationGap } from "@/types/pluginObservation";
+import type { EntraAccountPublic, EntraDeviceCodePollResult, EntraDeviceCodeStart } from "@/lib/connection/entraAuthentication";
 
 export function plDebugBootstrap(): Promise<PlDebugBootstrap> {
   return invoke("pl_debug_bootstrap");
@@ -1912,6 +1913,54 @@ export async function salesforceOauthPasswordLogin(params: SalesforceOAuthAuthor
 /** Identity of the user an established Salesforce connection is authenticated as (cached backend-side). */
 export async function salesforceCurrentUser(connectionId: string): Promise<SalesforceCurrentUser> {
   return invokeBackend("salesforce_current_user", { connectionId });
+}
+
+// ---------------------------------------------------------------------------
+// Microsoft Entra ID Account Manager (SQL Server, PostgreSQL, Azure Redis)
+// ---------------------------------------------------------------------------
+
+export async function entraListAccounts(): Promise<EntraAccountPublic[]> {
+  return invokeBackend("entra_list_accounts");
+}
+
+export async function entraSignInInteractive(params?: { tenantId?: string; clientId?: string; loginHint?: string }): Promise<EntraAccountPublic> {
+  return invokeBackend("entra_sign_in_interactive", {
+    tenantId: params?.tenantId || null,
+    clientId: params?.clientId || null,
+    loginHint: params?.loginHint || null,
+  });
+}
+
+export async function entraDeviceCodeStart(params?: { tenantId?: string; clientId?: string }): Promise<EntraDeviceCodeStart> {
+  return invokeBackend("entra_device_code_start", {
+    tenantId: params?.tenantId || null,
+    clientId: params?.clientId || null,
+  });
+}
+
+export async function entraDeviceCodePoll(params: { tenantId: string; clientId: string; deviceCode: string }): Promise<EntraDeviceCodePollResult> {
+  return invokeBackend("entra_device_code_poll", {
+    tenantId: params.tenantId,
+    clientId: params.clientId,
+    deviceCode: params.deviceCode,
+  });
+}
+
+export async function entraAddServicePrincipal(params: { tenantId: string; clientId: string; clientSecret: string; displayName?: string }): Promise<EntraAccountPublic> {
+  return invokeBackend("entra_add_service_principal", {
+    tenantId: params.tenantId,
+    clientId: params.clientId,
+    clientSecret: params.clientSecret,
+    displayName: params.displayName || null,
+  });
+}
+
+export async function entraRefreshAccountTenants(accountId: string): Promise<EntraAccountPublic> {
+  return invokeBackend("entra_refresh_account_tenants", { accountId });
+}
+
+export async function entraRemoveAccount(accountId: string): Promise<boolean> {
+  return invokeBackend("entra_remove_account", { accountId });
 }
 
 export async function connectDb(config: ConnectionConfig, clientAttempt?: number): Promise<string> {

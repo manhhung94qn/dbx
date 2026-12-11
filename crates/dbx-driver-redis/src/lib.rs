@@ -804,6 +804,52 @@ impl ConnectionLike for RedisClusterConnectionGuard<'_> {
     }
 }
 
+pub use dbx_driver_support::entra::EntraRuntimeContext;
+
+/// Resolves Microsoft Entra ID authentication for Azure Cache for Redis / Azure Managed Redis.
+///
+/// When `authentication=ActiveDirectory*` is configured in `url_params`, acquires a fresh Entra
+/// access token for `https://redis.azure.com`, ensures TLS is enabled, uses the JWT as the Redis
+/// password, and automatically uses the token's `oid` (Object ID) claim as the ACL username unless
+/// an explicit non-email username / Object ID was already entered.
+pub async fn resolve_redis_entra_config(
+    config: &ConnectionConfig,
+    timeout: Duration,
+    entra_ctx: &EntraRuntimeContext,
+) -> Result<ConnectionConfig, String> {
+    let Some(options) =
+        dbx_driver_support::entra::parse_entra_options_from_url_params(config.url_params.as_deref())?
+    else {
+        return Ok(config.clone());
+    };
+    let acquired = dbx_driver_support::entra::acquire_access_token(
+        dbx_driver_support::entra::EntraResource::AzureRedis,
+        &options,
+        &config.username,
+        &config.password,
+        timeout,
+        entra_ctx,
+    )
+    .await?;
+    let mut resolved = config.clone();
+    resolved.ssl = true;
+    resolved.password = acquired.access_token;
+    let current_user = resolved.username.trim();
+    // Azure Cache for Redis / Azure Managed Redis expect the Entra principal's Object ID (`oid`)
+    // as the ACL username rather than an email address.
+    if current_user.is_empty() || current_user.contains('@') {
+        if let Some(oid) = acquired.account_oid {
+            resolved.username = oid;
+        } else {
+            return Err(
+                "Microsoft Entra token for Azure Redis did not contain an `oid` claim. Enter your Microsoft Entra Object ID in the Username field."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(resolved)
+}
+
 pub async fn connect(url: &str, timeout: std::time::Duration) -> Result<redis::aio::MultiplexedConnection, String> {
     let client = redis::Client::open(url).map_err(|e| format!("Redis connection failed: {e}"))?;
     connect_client_with_timeout(&client, timeout, "Redis").await

@@ -1,0 +1,324 @@
+name: Build User Releases (Windows Scoop/Portable, Linux Desktop & Web)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish on this fork (e.g. v0.6.79-entra.1)"
+        type: string
+        default: "v0.6.79-entra.1"
+      publish_release:
+        description: "Publish GitHub Release with assets + ready-to-use Scoop dbx.json"
+        type: boolean
+        default: true
+      build_windows:
+        description: "Build Windows x64 (per-user NSIS + Portable ZIP + Scoop manifest)"
+        type: boolean
+        default: true
+      build_linux_desktop:
+        description: "Build Linux x64 Desktop (AppImage + deb)"
+        type: boolean
+        default: true
+      build_linux_web:
+        description: "Build Linux x64 Web server (dbx-web self-contained binary)"
+        type: boolean
+        default: true
+      run_tests:
+        description: "Run frontend & Rust Entra unit tests before bundling"
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "v*-entra*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    if: ${{ github.event_name == 'push' || inputs.build_windows }}
+    name: Windows x64 (Scoop Portable + currentUser NSIS)
+    runs-on: windows-2022
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: -C link-arg=/STACK:8388608
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run frontend typecheck and Entra tests
+        if: ${{ github.event_name == 'push' || inputs.run_tests }}
+        run: |
+          pnpm typecheck
+          pnpm test apps/desktop/src/lib/__tests__/connection/entraAuthentication.spec.ts apps/desktop/src/lib/connection/connectionParameterCatalog.spec.ts apps/desktop/src/lib/__tests__/connection/connectionPassword.spec.ts apps/desktop/src/lib/__tests__/connection/connectionAttemptTimeout.spec.ts
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./ -> target"
+          shared-key: windows-user-x64
+
+      - name: Run Rust Entra unit tests
+        if: ${{ github.event_name == 'push' || inputs.run_tests }}
+        shell: pwsh
+        run: |
+          cargo test -p dbx-driver-support --lib entra
+          cargo test -p dbx-driver-sqlserver --lib entra
+
+      - name: Build Windows x64 per-user NSIS installer (no admin required)
+        shell: pwsh
+        run: |
+          pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Package Portable ZIP and Scoop manifest (dbx.json)
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { "v0.6.79-entra.1" }
+          $version = $tag.TrimStart("v")
+          $outDir = "dist-windows-user"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $portableDir = Join-Path $outDir "DBX-portable"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/dbx.exe" (Join-Path $portableDir "DBX.exe")
+
+          $zipName = "DBX-windows-x64-portable.zip"
+          $zipPath = Join-Path $outDir $zipName
+          Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath $zipPath -Force
+          Remove-Item $portableDir -Recurse -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path (Join-Path $outDir "$zipName.sha256") -Value "$hash  $zipName" -Encoding Ascii
+
+          $downloadUrl = "https://github.com/$($env:REPO_SLUG)/releases/download/$tag/$zipName"
+          $manifest = [ordered]@{
+            version     = $version
+            description = "DBX database client with full Microsoft Entra ID support (SQL Server, PostgreSQL, Azure Redis)"
+            homepage    = "https://github.com/$($env:REPO_SLUG)"
+            license     = "Apache-2.0"
+            architecture = [ordered]@{
+              "64bit" = [ordered]@{
+                url  = $downloadUrl
+                hash = $hash
+              }
+            }
+            bin         = @(,@("DBX.exe", "dbx"))
+            shortcuts   = @(,@("DBX.exe", "DBX"))
+            checkver    = [ordered]@{
+              github = "https://github.com/$($env:REPO_SLUG)"
+              regex  = "/releases/tag/v?([\d.]+(?:-[\w.]+)?)"
+            }
+            autoupdate  = [ordered]@{
+              architecture = [ordered]@{
+                "64bit" = [ordered]@{
+                  url = "https://github.com/$($env:REPO_SLUG)/releases/download/v`$version/$zipName"
+                }
+              }
+              hash = [ordered]@{
+                url = "`$url.sha256"
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 10 | Set-Content -Path (Join-Path $outDir "dbx.json") -Encoding UTF8
+
+          $nsisDir = "target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $outDir $_.Name)
+          }
+          Get-ChildItem $outDir
+
+      - name: Upload Windows & Scoop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbx-windows-x64-user-entra
+          path: dist-windows-user/*
+          retention-days: 30
+
+  build-linux-desktop:
+    if: ${{ github.event_name == 'push' || inputs.build_linux_desktop }}
+    name: Linux x64 Desktop (AppImage + deb)
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./ -> target"
+          shared-key: linux-desktop-x64
+
+      - name: Install Linux desktop system dependencies
+        run: sudo python3 .github/scripts/ci-install-system-deps.py --group release
+
+      - name: Prepare Wayland-capable AppImage bundler
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/dbx-tauri-cache
+        run: |
+          echo "XDG_CACHE_HOME=${XDG_CACHE_HOME}" >> "$GITHUB_ENV"
+          ./.github/scripts/prepare-appimage-bundler.sh x86_64-unknown-linux-gnu
+
+      - name: Build Linux x64 AppImage & deb
+        run: |
+          pnpm tauri build --target x86_64-unknown-linux-gnu --bundles appimage,deb --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Collect Linux desktop bundles
+        run: |
+          mkdir -p dist-linux-desktop
+          cp target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage dist-linux-desktop/ || true
+          cp target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb dist-linux-desktop/ || true
+          ls -lh dist-linux-desktop
+
+      - name: Upload Linux desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbx-linux-x64-desktop-entra
+          path: dist-linux-desktop/*
+          retention-days: 30
+
+  build-linux-web:
+    if: ${{ github.event_name == 'push' || inputs.build_linux_web }}
+    name: Linux x64 Web Server (dbx-web)
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend bundle for dbx-web
+        run: pnpm build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./ -> target"
+          shared-key: linux-web-x64
+
+      - name: Install Linux build libraries for dbx-web
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev
+
+      - name: Run Rust Entra unit tests
+        if: ${{ github.event_name == 'push' || inputs.run_tests }}
+        run: |
+          cargo test -p dbx-driver-support --lib entra
+          cargo test -p dbx-driver-sqlserver --lib entra
+
+      - name: Build self-contained dbx-web binary (embedded frontend)
+        run: |
+          cargo build --package dbx-web --release --features embed-static --target x86_64-unknown-linux-gnu
+
+      - name: Package dbx-web tar.gz
+        run: |
+          mkdir -p dist-linux-web/dbx-web-linux-x64
+          cp target/x86_64-unknown-linux-gnu/release/dbx-web dist-linux-web/dbx-web-linux-x64/
+          chmod +x dist-linux-web/dbx-web-linux-x64/dbx-web
+          tar -C dist-linux-web -czf dist-linux-web/dbx-web-linux-x64.tar.gz dbx-web-linux-x64
+          rm -rf dist-linux-web/dbx-web-linux-x64
+          ls -lh dist-linux-web
+
+      - name: Upload Linux web server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbx-web-linux-x64-entra
+          path: dist-linux-web/*
+          retention-days: 30
+
+  publish-release:
+    needs: [build-windows, build-linux-desktop, build-linux-web]
+    if: ${{ !cancelled() && (github.event_name == 'push' || inputs.publish_release) && (needs.build-windows.result == 'success' || needs.build-linux-desktop.result == 'success' || needs.build-linux-web.result == 'success') }}
+    name: Publish GitHub Release & Scoop Manifest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG:-v0.6.79-entra.1}"
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "## DBX with Full Microsoft Entra ID (SQL Server, PostgreSQL, Azure Redis)"
+            echo ""
+            echo "Includes Microsoft Account Manager (Browser PKCE, Device Code, Service Principal, Azure CLI/azd), multi-tenant support, Web mode support, and Windows/Linux per-user packages."
+            echo ""
+            if [ -f "release-assets/dbx.json" ]; then
+              echo "### Scoop Custom Bucket Manifest (\`bucket/dbx.json\`)"
+              echo '```json'
+              cat release-assets/dbx.json
+              echo '```'
+            fi
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" --repo "$REPO_SLUG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$REPO_SLUG" --clobber
+            gh release edit "$TAG" --repo "$REPO_SLUG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$REPO_SLUG" \
+              --target "$GITHUB_SHA" \
+              --title "DBX $TAG (Microsoft Entra ID)" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease
+          fi

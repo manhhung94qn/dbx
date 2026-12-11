@@ -12,6 +12,8 @@ import { Input } from "@/components/ui/input";
 import PasswordInput from "@/components/ui/PasswordInput.vue";
 import SavePasswordCheckbox from "@/components/connection/SavePasswordCheckbox.vue";
 import ConnectionParametersDialog from "@/components/connection/ConnectionParametersDialog.vue";
+import MicrosoftAccountManagerDialog from "@/components/connection/MicrosoftAccountManagerDialog.vue";
+import MicrosoftEntraAuthSection from "@/components/connection/MicrosoftEntraAuthSection.vue";
 import { parseConnectionParameters, patchConnectionParameter } from "@/lib/connection/connectionParameterDocument";
 import { connectionParameterSyntax, type ConnectionParameterDefinition } from "@/lib/connection/connectionParameterCatalog";
 import { Label } from "@/components/ui/label";
@@ -183,6 +185,17 @@ import {
   sqlServerWindowsTlsEncryptionDisabled,
   type SqlServerAuthentication,
 } from "@/lib/connection/sqlServerAuthentication";
+import {
+  connectionUsesMicrosoftEntra,
+  connectionUsesPasswordlessEntra,
+  readEntraConnectionConfig,
+  readEntraConnectionParams,
+  setEntraAccountId,
+  setEntraAuthenticationMode,
+  setEntraTenantId,
+  syncEntraExternalConfig,
+  type EntraAccountPublic,
+} from "@/lib/connection/entraAuthentication";
 import { parseSqlServerHostPort, resolveSqlServerPortSubmission } from "@/lib/sqlserver/sqlServerHostPort";
 import { normalizeNacosConsoleUrl, normalizeNacosEndpoint, normalizeNacosMetricsUrl, parseNacosManagedNamespaces } from "@/lib/nacos/nacosAdmin";
 import { loadReadableNacosNamespaces, nacosNamespaceIdentity, normalizeNacosNamespaceSelection } from "@/lib/nacos/nacosNamespaceVisibility";
@@ -762,8 +775,12 @@ function sshLayersForConfig(config: LegacyConnectionConfig): SshTunnelConfig[] {
 
 const form = ref(defaultForm());
 const parameterEditorOpen = ref(false);
+const entraAccountManagerOpen = ref(false);
 watch(open, (value) => {
-  if (!value) parameterEditorOpen.value = false;
+  if (!value) {
+    parameterEditorOpen.value = false;
+    entraAccountManagerOpen.value = false;
+  }
 });
 const parameterDriverDefinitions = ref<ConnectionParameterDefinition[]>([]);
 const parameterMetadataLoading = ref(false);
@@ -771,7 +788,7 @@ const parameterMetadataError = ref("");
 let parameterMetadataRequest = 0;
 const configuredParameterCount = computed(() => parseConnectionParameters(form.value.url_params || "", connectionParameterSyntax(form.value)).entries.length);
 function applyConnectionParameters(value: string) {
-  form.value.url_params = value;
+  applyEntraUrlParams(value);
   resetTestState();
 }
 const sidebarVisibilitySettings = computed(() => {
@@ -2719,7 +2736,7 @@ async function installSqlServerLegacyCompatibilityComponentIfNeeded(): Promise<b
 
 async function setSqlServerDriverMode(mode: "auto" | "legacy") {
   if (form.value.db_type !== "sqlserver") return;
-  if (mode === "legacy" && sqlServerUsesWindowsAuthentication(form.value)) return;
+  if (mode === "legacy" && (sqlServerUsesWindowsAuthentication(form.value) || connectionUsesMicrosoftEntra(form.value))) return;
   // The connection test may still be using the previous compatibility mode.
   resetTestState();
   if (mode === "auto") {
@@ -4634,6 +4651,12 @@ const canCloseAgentInstallDialog = computed(() => !agentInstallRunning.value || 
 const sqlServerDriverMode = computed<"auto" | "legacy">(() => (sqlServerUsesLegacyCompatibility(form.value) ? "legacy" : "auto"));
 const sqlServerAuthMode = computed(() => sqlServerAuthentication(form.value.url_params));
 const sqlServerWindowsAuthSelected = computed(() => sqlServerUsesWindowsAuthentication(form.value));
+const entraAuthSelected = computed(() => connectionUsesMicrosoftEntra(form.value));
+const entraPasswordlessSelected = computed(() => connectionUsesPasswordlessEntra(form.value));
+const sqlServerEntraSelected = computed(() => form.value.db_type === "sqlserver" && entraAuthSelected.value);
+const entraInlineServicePrincipal = computed(
+  () => entraAuthSelected.value && readEntraConnectionConfig(form.value).mode === "ActiveDirectoryServicePrincipal" && !readEntraConnectionConfig(form.value).accountId,
+);
 const sqlServerWindowsAuthAvailable = isDesktop && isWindows();
 const sqlServerWindowsTrustServerCertState = computed(() => sqlServerTrustServerCertificate(form.value.url_params));
 const sqlServerWindowsTrustServerCert = computed<boolean>({
@@ -4668,9 +4691,82 @@ const sqlServerAuthError = computed(() => {
   if (!sqlServerWindowsTrustServerCert.value && !isValidSqlServerCertificateHostName(sqlServerWindowsCertHostName.value)) return t("connection.sqlServerAuthInvalid");
   return "";
 });
-function setSqlServerAuthMode(mode: SqlServerAuthentication) {
+function applyEntraUrlParams(nextUrlParams: string) {
+  form.value.url_params = nextUrlParams;
+  form.value.external_config = syncEntraExternalConfig(form.value.external_config, nextUrlParams);
+}
+
+function setSqlServerAuthMode(mode: SqlServerAuthentication | "entra") {
   if (mode === "windows" && (!sqlServerWindowsAuthAvailable || sqlServerDriverMode.value === "legacy")) return;
-  form.value.url_params = setSqlServerAuthentication(form.value.url_params, mode);
+  if (mode === "entra") {
+    if (sqlServerDriverMode.value === "legacy") return;
+    const defaultMode = isDesktop ? "ActiveDirectoryInteractive" : "ActiveDirectoryDeviceCode";
+    const baseParams = form.value.url_params?.trim().startsWith("__DBX_SAVED_CREDENTIAL__:") ? "" : form.value.url_params;
+    applyEntraUrlParams(setEntraAuthenticationMode(baseParams, readEntraConnectionConfig(form.value).mode ?? defaultMode));
+    resetTestState();
+    return;
+  }
+  const baseParams = form.value.url_params?.trim().startsWith("__DBX_SAVED_CREDENTIAL__:") ? "" : form.value.url_params;
+  const withoutEntra = setEntraAuthenticationMode(baseParams, null);
+  applyEntraUrlParams(setSqlServerAuthentication(withoutEntra, mode));
+  resetTestState();
+}
+
+function setGenericEntraEnabled(enabled: boolean) {
+  const baseParams = form.value.url_params?.trim().startsWith("__DBX_SAVED_CREDENTIAL__:") ? "" : form.value.url_params;
+  if (enabled) {
+    const defaultMode = isDesktop ? "ActiveDirectoryInteractive" : "ActiveDirectoryDeviceCode";
+    let next = setEntraAuthenticationMode(baseParams, readEntraConnectionConfig(form.value).mode ?? defaultMode);
+    if (form.value.db_type === "postgres") {
+      const currentSsl = getUrlParam(next, "sslmode").toLowerCase();
+      if (!currentSsl || currentSsl === "disable" || currentSsl === "allow" || currentSsl === "prefer") {
+        next = setUrlParam(next, "sslmode", "require");
+      }
+      form.value.ssl = true;
+    } else if (form.value.db_type === "redis") {
+      form.value.ssl = true;
+      if (form.value.port === 6379) {
+        form.value.port = 6380;
+      }
+    }
+    applyEntraUrlParams(next);
+  } else {
+    applyEntraUrlParams(setEntraAuthenticationMode(baseParams, null));
+  }
+  resetTestState();
+}
+
+function handleEntraUrlParamsChange(value: string) {
+  applyEntraUrlParams(value);
+  resetTestState();
+}
+
+function handleSelectEntraAccount(account: EntraAccountPublic) {
+  const targetMode =
+    account.kind === "servicePrincipal"
+      ? "ActiveDirectoryServicePrincipal"
+      : account.kind === "deviceCode"
+        ? "ActiveDirectoryDeviceCode"
+        : "ActiveDirectoryInteractive";
+  const baseParams = form.value.url_params?.trim().startsWith("__DBX_SAVED_CREDENTIAL__:") ? "" : form.value.url_params;
+  let next = setEntraAuthenticationMode(baseParams, targetMode);
+  next = setEntraAccountId(next, account.id);
+  if (account.homeTenantId && !readEntraConnectionParams(next).tenantId) {
+    next = setEntraTenantId(next, account.homeTenantId);
+  }
+  if (form.value.db_type === "postgres") {
+    const currentSsl = getUrlParam(next, "sslmode").toLowerCase();
+    if (!currentSsl || currentSsl === "disable" || currentSsl === "allow" || currentSsl === "prefer") {
+      next = setUrlParam(next, "sslmode", "require");
+    }
+    form.value.ssl = true;
+  } else if (form.value.db_type === "redis") {
+    form.value.ssl = true;
+  }
+  applyEntraUrlParams(next);
+  if (form.value.db_type !== "redis" && account.kind !== "servicePrincipal") {
+    form.value.username = account.username;
+  }
   resetTestState();
 }
 async function browseSqlServerCaCert() {
@@ -7951,7 +8047,7 @@ function openExternalUrl(url: string) {
 </script>
 
 <template>
-  <Dialog :open="open && !parameterEditorOpen" @update:open="open = $event">
+  <Dialog :open="open && !parameterEditorOpen && !entraAccountManagerOpen" @update:open="open = $event">
     <DialogContent :style="dialogContentStyle" class="connection-dialog-content" :class="connectionDialogContentClass" @interact-outside.prevent @escape-key-down="handleDialogEscape" @keydown="preventDialogDocumentSelectAll" @copy="copyDialogPasswordFieldValue">
       <DialogHeader class="cursor-move select-none" @pointerdown="onDialogHeaderPointerDown" @pointermove="onDialogHeaderPointerMove" @pointerup="onDialogHeaderPointerEnd" @pointercancel="onDialogHeaderPointerEnd">
         <DialogTitle>{{ editingId ? t("connection.editTitle") : t("connection.title") }}</DialogTitle>
@@ -9064,14 +9160,31 @@ function openExternalUrl(url: string) {
                       </div>
                     </template>
                     <div class="grid grid-cols-4 items-center gap-4">
-                      <Label :class="connectionLabelClass">{{ t("connection.user") }}</Label>
-                      <Input v-model="form.username" class="col-span-3" placeholder="default" />
+                      <Label :class="connectionLabelClass">Authentication</Label>
+                      <div class="col-span-3 flex flex-wrap gap-2" role="group" aria-label="Redis Authentication">
+                        <Button type="button" size="sm" :variant="!entraAuthSelected ? 'default' : 'outline'" :aria-pressed="!entraAuthSelected" @click="setGenericEntraEnabled(false)">Password / ACL</Button>
+                        <Button type="button" size="sm" :variant="entraAuthSelected ? 'default' : 'outline'" :aria-pressed="entraAuthSelected" @click="setGenericEntraEnabled(true)">Microsoft Entra ID</Button>
+                      </div>
                     </div>
+                    <MicrosoftEntraAuthSection
+                      v-if="entraAuthSelected"
+                      db-type="redis"
+                      :url-params="form.url_params || ''"
+                      :external-config="form.external_config"
+                      :username="form.username"
+                      @update:url-params="handleEntraUrlParamsChange"
+                      @update:username="form.username = $event"
+                      @open-account-manager="entraAccountManagerOpen = true"
+                    />
                     <div class="grid grid-cols-4 items-center gap-4">
-                      <Label :class="connectionLabelClass">{{ t("connection.password") }}</Label>
-                      <PasswordInput v-model="form.password" class="col-span-3" :placeholder="t('connection.databasePlaceholder')" />
+                      <Label :class="connectionLabelClass">{{ entraAuthSelected ? "Object ID / User" : t("connection.user") }}</Label>
+                      <Input v-model="form.username" class="col-span-3" :placeholder="entraAuthSelected ? 'Auto-detected from Microsoft Entra token (oid)' : 'default'" />
                     </div>
-                    <SavePasswordCheckbox v-model="form.save_password" />
+                    <div v-if="!entraPasswordlessSelected" class="grid grid-cols-4 items-center gap-4">
+                      <Label :class="connectionLabelClass">{{ entraInlineServicePrincipal ? "Client Secret" : t("connection.password") }}</Label>
+                      <PasswordInput v-model="form.password" class="col-span-3" :placeholder="entraInlineServicePrincipal ? 'Service Principal Client Secret' : t('connection.databasePlaceholder')" />
+                    </div>
+                    <SavePasswordCheckbox v-if="!entraPasswordlessSelected" v-model="form.save_password" />
                     <div class="grid grid-cols-4 items-center gap-4">
                       <Label :class="connectionLabelSmallClass">{{ t("connection.redisKeySeparator") }}</Label>
                       <Input v-model="form.redis_key_separator" class="col-span-3 h-8 text-xs" placeholder=":" />
@@ -10005,7 +10118,7 @@ function openExternalUrl(url: string) {
                       <Label :class="connectionLabelSmallClass">{{ t("connection.driverMode") }}</Label>
                       <div class="col-span-3 flex items-center gap-2">
                         <Button size="sm" :variant="sqlServerDriverMode === 'legacy' ? 'outline' : 'default'" :disabled="agentInstallRunning" @click="setSqlServerDriverMode('auto')">{{ t("connection.mongoDriverAuto") }}</Button>
-                        <Button size="sm" :variant="sqlServerDriverMode === 'legacy' ? 'default' : 'outline'" :disabled="agentInstallRunning || sqlServerWindowsAuthSelected" @click="setSqlServerDriverMode('legacy')">{{ t("connection.mongoDriverLegacy") }}</Button>
+                        <Button size="sm" :variant="sqlServerDriverMode === 'legacy' ? 'default' : 'outline'" :disabled="agentInstallRunning || sqlServerWindowsAuthSelected || sqlServerEntraSelected" @click="setSqlServerDriverMode('legacy')">{{ t("connection.mongoDriverLegacy") }}</Button>
                         <Tooltip>
                           <TooltipTrigger as-child>
                             <CircleHelp class="h-3.5 w-3.5 cursor-help text-muted-foreground hover:text-foreground" />
@@ -10120,17 +10233,48 @@ function openExternalUrl(url: string) {
                       <Label :class="connectionLabelClass">{{ t("connection.sqlServerAuthentication") }}</Label>
                       <div class="col-span-3 space-y-2">
                         <div class="flex flex-wrap gap-2" role="group" :aria-label="t('connection.sqlServerAuthentication')">
-                          <Button type="button" size="sm" :variant="sqlServerAuthMode === 'sql' ? 'default' : 'outline'" :aria-pressed="sqlServerAuthMode === 'sql'" @click="setSqlServerAuthMode('sql')">{{ t("connection.sqlServerAuthSql") }}</Button>
-                          <Button type="button" size="sm" :variant="sqlServerAuthMode === 'windows' ? 'default' : 'outline'" :aria-pressed="sqlServerAuthMode === 'windows'" :disabled="!sqlServerWindowsAuthAvailable || sqlServerDriverMode === 'legacy'" @click="setSqlServerAuthMode('windows')">{{
+                          <Button type="button" size="sm" :variant="!sqlServerEntraSelected && sqlServerAuthMode === 'sql' ? 'default' : 'outline'" :aria-pressed="!sqlServerEntraSelected && sqlServerAuthMode === 'sql'" @click="setSqlServerAuthMode('sql')">{{ t("connection.sqlServerAuthSql") }}</Button>
+                          <Button type="button" size="sm" :variant="!sqlServerEntraSelected && sqlServerAuthMode === 'windows' ? 'default' : 'outline'" :aria-pressed="!sqlServerEntraSelected && sqlServerAuthMode === 'windows'" :disabled="!sqlServerWindowsAuthAvailable || sqlServerDriverMode === 'legacy'" @click="setSqlServerAuthMode('windows')">{{
                             t("connection.sqlServerAuthWindows")
                           }}</Button>
+                          <Button type="button" size="sm" :variant="sqlServerEntraSelected ? 'default' : 'outline'" :aria-pressed="sqlServerEntraSelected" :disabled="sqlServerDriverMode === 'legacy'" @click="setSqlServerAuthMode('entra')">Microsoft Entra ID</Button>
                         </div>
                         <p v-if="sqlServerWindowsAuthSelected" class="text-xs text-muted-foreground">{{ t("connection.sqlServerWindowsAuthHint") }}</p>
                         <p v-if="sqlServerAuthError" role="alert" class="text-xs text-destructive">{{ sqlServerAuthError }}</p>
-                        <p v-else-if="!sqlServerWindowsAuthAvailable" class="text-xs text-muted-foreground">{{ t("connection.sqlServerWindowsAuthUnsupported") }}</p>
+                        <p v-else-if="!sqlServerWindowsAuthAvailable && !sqlServerEntraSelected" class="text-xs text-muted-foreground">{{ t("connection.sqlServerWindowsAuthUnsupported") }}</p>
                         <p v-else-if="sqlServerDriverMode === 'legacy'" class="text-xs text-muted-foreground">{{ t("connection.sqlServerWindowsAuthNativeOnly") }}</p>
                       </div>
                     </div>
+
+                    <MicrosoftEntraAuthSection
+                      v-if="sqlServerEntraSelected"
+                      db-type="sqlserver"
+                      :url-params="form.url_params || ''"
+                      :external-config="form.external_config"
+                      :username="form.username"
+                      @update:url-params="handleEntraUrlParamsChange"
+                      @update:username="form.username = $event"
+                      @open-account-manager="entraAccountManagerOpen = true"
+                    />
+
+                    <div v-if="form.db_type === 'postgres'" class="grid grid-cols-4 items-center gap-4">
+                      <Label :class="connectionLabelClass">Authentication</Label>
+                      <div class="col-span-3 flex flex-wrap gap-2" role="group" aria-label="PostgreSQL Authentication">
+                        <Button type="button" size="sm" :variant="!entraAuthSelected ? 'default' : 'outline'" :aria-pressed="!entraAuthSelected" @click="setGenericEntraEnabled(false)">Password</Button>
+                        <Button type="button" size="sm" :variant="entraAuthSelected ? 'default' : 'outline'" :aria-pressed="entraAuthSelected" @click="setGenericEntraEnabled(true)">Microsoft Entra ID</Button>
+                      </div>
+                    </div>
+
+                    <MicrosoftEntraAuthSection
+                      v-if="form.db_type === 'postgres' && entraAuthSelected"
+                      db-type="postgres"
+                      :url-params="form.url_params || ''"
+                      :external-config="form.external_config"
+                      :username="form.username"
+                      @update:url-params="handleEntraUrlParamsChange"
+                      @update:username="form.username = $event"
+                      @open-account-manager="entraAccountManagerOpen = true"
+                    />
 
                     <template v-if="form.db_type === 'sqlserver' && sqlServerWindowsAuthSelected">
                       <div class="grid grid-cols-4 items-center gap-4">
@@ -10170,12 +10314,12 @@ function openExternalUrl(url: string) {
                       <Input v-model="form.username" class="col-span-3" />
                     </div>
 
-                    <div v-if="form.db_type !== 'spanner' && !sqlServerWindowsAuthSelected" class="grid grid-cols-4 items-center gap-4">
-                      <Label :class="connectionLabelClass">{{ form.db_type === "meilisearch" || (form.db_type === "elasticsearch" && elasticsearchAuthType === "apiKey") ? t("connection.mqAuthApiKey") : t("connection.password") }}</Label>
-                      <PasswordInput v-model="form.password" class="col-span-3" :placeholder="form.db_type === 'elasticsearch' && elasticsearchAuthType === 'apiKey' ? 'Base64(id:api_key)' : undefined" />
+                    <div v-if="form.db_type !== 'spanner' && !sqlServerWindowsAuthSelected && !entraPasswordlessSelected" class="grid grid-cols-4 items-center gap-4">
+                      <Label :class="connectionLabelClass">{{ entraInlineServicePrincipal ? "Client Secret" : form.db_type === "meilisearch" || (form.db_type === "elasticsearch" && elasticsearchAuthType === "apiKey") ? t("connection.mqAuthApiKey") : t("connection.password") }}</Label>
+                      <PasswordInput v-model="form.password" class="col-span-3" :placeholder="entraInlineServicePrincipal ? 'Service Principal Client Secret' : form.db_type === 'elasticsearch' && elasticsearchAuthType === 'apiKey' ? 'Base64(id:api_key)' : undefined" />
                     </div>
 
-                    <SavePasswordCheckbox v-if="form.db_type !== 'spanner' && !sqlServerWindowsAuthSelected" v-model="form.save_password" />
+                    <SavePasswordCheckbox v-if="form.db_type !== 'spanner' && !sqlServerWindowsAuthSelected && !entraPasswordlessSelected" v-model="form.save_password" />
 
                     <div v-if="form.db_type !== 'hbase' && form.db_type !== 'meilisearch' && form.db_type !== 'solr' && form.db_type !== 'spanner'" class="grid grid-cols-4 items-center gap-4">
                       <Label :class="connectionLabelClass">{{ databaseLabel }}</Label>
@@ -12025,6 +12169,8 @@ function openExternalUrl(url: string) {
   </Dialog>
 
   <ConnectionParametersDialog v-if="open" v-model:open="parameterEditorOpen" :model-value="form.url_params" :context="form" :definitions="parameterDriverDefinitions" :loading="parameterMetadataLoading" :metadata-error="parameterMetadataError" @apply="applyConnectionParameters" />
+
+  <MicrosoftAccountManagerDialog v-if="open" v-model:open="entraAccountManagerOpen" @select="handleSelectEntraAccount" />
 
   <DangerConfirmDialog
     v-if="open && showConnectionUrlCopyConfirm"

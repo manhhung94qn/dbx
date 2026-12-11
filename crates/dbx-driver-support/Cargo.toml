@@ -14,15 +14,18 @@ dbx-platform = { path = "../dbx-platform" }
 dbx-types = { path = "../dbx-types", default-features = false }
 bytes = "1"
 base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
 glob = "0.3"
 log = "0.4"
+open = "5"
 portpicker = "0.1.1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "socks"] }
 russh = "0.60"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision", "preserve_order"] }
+sha2 = "0.10"
 sqlparser = { version = "0.62.0", features = ["visitor"] }
-tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "process", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4"] }
 

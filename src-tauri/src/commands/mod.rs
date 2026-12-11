@@ -19,6 +19,7 @@ pub mod diagnostics;
 pub mod dialect_cmd;
 pub mod docs;
 pub mod document_cmd;
+pub mod entra_auth;
 pub mod etcd_cmd;
 pub mod external_db;
 pub mod external_sql;

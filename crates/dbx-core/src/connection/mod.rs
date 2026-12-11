@@ -631,6 +631,8 @@ pub struct AppState {
     connection_idle_closed: tokio::sync::broadcast::Sender<ConnectionIdleClosedEvent>,
     mongo_oidc_browser_opener: std::sync::RwLock<Option<MongoOidcBrowserOpener>>,
     salesforce_browser_opener: std::sync::RwLock<Option<SfBrowserOpener>>,
+    entra_browser_opener: std::sync::RwLock<Option<crate::entra::EntraBrowserOpener>>,
+    entra_vault: tokio::sync::OnceCell<Arc<crate::entra::EntraAccountVault>>,
     #[cfg(feature = "mq-admin")]
     pub mq_registry: crate::mq::MqAdminRegistry,
 }
@@ -2339,6 +2341,8 @@ impl AppState {
             connection_idle_closed: tokio::sync::broadcast::Sender::new(64),
             mongo_oidc_browser_opener: std::sync::RwLock::new(None),
             salesforce_browser_opener: std::sync::RwLock::new(None),
+            entra_browser_opener: std::sync::RwLock::new(None),
+            entra_vault: tokio::sync::OnceCell::new(),
             #[cfg(feature = "mq-admin")]
             mq_registry: crate::mq::MqAdminRegistry::new(),
         }
@@ -2385,6 +2389,48 @@ impl AppState {
 
     pub fn salesforce_browser_opener(&self) -> Option<SfBrowserOpener> {
         self.salesforce_browser_opener.read().expect("Salesforce browser opener lock poisoned").clone()
+    }
+
+    pub fn set_entra_browser_opener(&self, opener: crate::entra::EntraBrowserOpener) {
+        *self.entra_browser_opener.write().expect("Entra browser opener lock poisoned") = Some(opener);
+    }
+
+    pub fn entra_browser_opener(&self) -> Option<crate::entra::EntraBrowserOpener> {
+        self.entra_browser_opener.read().expect("Entra browser opener lock poisoned").clone()
+    }
+
+    pub async fn entra_vault(&self) -> Arc<crate::entra::EntraAccountVault> {
+        self.entra_vault
+            .get_or_init(|| async {
+                let initial = match self
+                    .storage
+                    .get_secret("dbx.global", "microsoft_entra_accounts")
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        log::warn!("Failed to load persisted Microsoft Entra accounts: {error}");
+                        None
+                    }
+                };
+                let storage = self.storage.clone();
+                let persist: crate::entra::EntraVaultPersistFn = Arc::new(move |json: String| {
+                    let storage = storage.clone();
+                    Box::pin(async move {
+                        storage.set_secret("dbx.global", "microsoft_entra_accounts", &json).await
+                    })
+                });
+                Arc::new(crate::entra::EntraAccountVault::from_serialized(initial.as_deref(), Some(persist)))
+            })
+            .await
+            .clone()
+    }
+
+    pub async fn entra_runtime_context(&self) -> crate::entra::EntraRuntimeContext {
+        crate::entra::EntraRuntimeContext {
+            browser_opener: self.entra_browser_opener(),
+            vault: Some(self.entra_vault().await),
+        }
     }
 
     pub(crate) async fn acquire_metadata_permit(
@@ -2670,19 +2716,25 @@ impl AppState {
         }
 
         // A static tunnel has already chosen the TCP port, even if it is 1433.
+        let entra_ctx = self.entra_runtime_context().await;
         self.http_tunnels
             .with_connection_errors(host, port, |port| {
-                db::sqlserver::connect_with_port_explicit_and_init_script(
-                    host,
-                    port,
-                    config.sqlserver_port_explicit() || config.has_effective_transport_layers(),
-                    &config.username,
-                    &config.password,
-                    config.database.as_deref(),
-                    config.url_params.as_deref(),
-                    config.init_script.as_deref(),
-                    connect_timeout,
-                )
+                let entra_ctx = entra_ctx.clone();
+                async move {
+                    db::sqlserver::connect_with_port_explicit_and_init_script_and_entra(
+                        host,
+                        port,
+                        config.sqlserver_port_explicit() || config.has_effective_transport_layers(),
+                        &config.username,
+                        &config.password,
+                        config.database.as_deref(),
+                        config.url_params.as_deref(),
+                        config.init_script.as_deref(),
+                        connect_timeout,
+                        &entra_ctx,
+                    )
+                    .await
+                }
             })
             .await?;
         Ok(ConnectionTestResult::success("Connection successful"))
@@ -2716,20 +2768,26 @@ impl AppState {
             return Ok(PoolKind::agent(client));
         }
 
+        let entra_ctx = self.entra_runtime_context().await;
         let client = self
             .http_tunnels
             .with_connection_errors(host, port, |port| {
-                db::sqlserver::connect_with_port_explicit_and_init_script(
-                    host,
-                    port,
-                    config.sqlserver_port_explicit() || config.has_effective_transport_layers(),
-                    &config.username,
-                    &config.password,
-                    config.database.as_deref(),
-                    config.url_params.as_deref(),
-                    config.init_script.as_deref(),
-                    connect_timeout,
-                )
+                let entra_ctx = entra_ctx.clone();
+                async move {
+                    db::sqlserver::connect_with_port_explicit_and_init_script_and_entra(
+                        host,
+                        port,
+                        config.sqlserver_port_explicit() || config.has_effective_transport_layers(),
+                        &config.username,
+                        &config.password,
+                        config.database.as_deref(),
+                        config.url_params.as_deref(),
+                        config.init_script.as_deref(),
+                        connect_timeout,
+                        &entra_ctx,
+                    )
+                    .await
+                }
             })
             .await?;
         Ok(PoolKind::SqlServer(Arc::new(tokio::sync::Mutex::new(client))))
@@ -3944,10 +4002,12 @@ impl AppState {
                 // A session pool must have one physical client: sequential
                 // statements can otherwise lose temp tables/SET state when a
                 // pool checkout selects another PostgreSQL connection.
-                let pg_pool = db::postgres::connect_with_max_connections(
+                let entra_ctx = self.entra_runtime_context().await;
+                let pg_pool = db::postgres::connect_with_max_connections_and_entra(
                     &url,
                     connect_timeout,
                     postgres_pool_max_connections_for_session(client_session_id),
+                    &entra_ctx,
                 )
                 .await?;
                 // Build TLS cancel context for reconstructing TLS connection during cancel
@@ -4038,17 +4098,20 @@ impl AppState {
                 )
             }
             DatabaseType::Redis => {
-                let con = if db_config.uses_redis_cluster() {
+                let entra_ctx = self.entra_runtime_context().await;
+                let redis_config =
+                    db::redis_driver::resolve_redis_entra_config(&db_config, connect_timeout, &entra_ctx).await?;
+                let con = if redis_config.uses_redis_cluster() {
                     db::redis_driver::RedisConnection::Cluster(
-                        self.connect_redis_cluster(connection_id, &db_config).await?,
+                        self.connect_redis_cluster(connection_id, &redis_config).await?,
                     )
-                } else if db_config.uses_redis_sentinel() {
+                } else if redis_config.uses_redis_sentinel() {
                     db::redis_driver::RedisConnection::Direct(
-                        self.connect_redis_sentinel(connection_id, &db_config).await?,
+                        self.connect_redis_sentinel(connection_id, &redis_config).await?,
                     )
                 } else {
                     db::redis_driver::RedisConnection::Direct(
-                        db::redis_driver::connect_standalone(&db_config, &host, port, connect_timeout).await?,
+                        db::redis_driver::connect_standalone(&redis_config, &host, port, connect_timeout).await?,
                     )
                 };
                 PoolKind::Redis(Arc::new(con))

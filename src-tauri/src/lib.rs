@@ -2549,6 +2549,13 @@ pub fn run() {
                     .open_url(url, None::<&str>)
                     .map_err(|err| format!("Failed to open the system browser: {err}"))
             }));
+            let entra_app_handle = app.handle().clone();
+            state.set_entra_browser_opener(Arc::new(move |url| {
+                entra_app_handle
+                    .opener()
+                    .open_url(url, None::<&str>)
+                    .map_err(|err| format!("Failed to open the system browser: {err}"))
+            }));
             let state = Arc::new(state);
             app.manage(state.clone());
             commands::plugins::install_plugin_event_bridge(app.handle(), state.clone());
@@ -2896,6 +2903,13 @@ pub fn run() {
             commands::salesforce_oauth::salesforce_oauth_refresh,
             commands::salesforce_oauth::salesforce_oauth_password_login,
             commands::salesforce_oauth::salesforce_current_user,
+            commands::entra_auth::entra_list_accounts,
+            commands::entra_auth::entra_sign_in_interactive,
+            commands::entra_auth::entra_device_code_start,
+            commands::entra_auth::entra_device_code_poll,
+            commands::entra_auth::entra_add_service_principal,
+            commands::entra_auth::entra_refresh_account_tenants,
+            commands::entra_auth::entra_remove_account,
             commands::connection::connect_db,
             commands::connection::connection_final_proxy_port,
             commands::connection::disconnect_db,

@@ -3,8 +3,9 @@ import type { MqttConnectionConfig } from "@/types/mqtt";
 import { isSavedCredential } from "@/lib/security/passwordViewer";
 import { pluginFieldIsRequired } from "@/lib/plugins/pluginFieldConditions";
 import { sqlServerUsesWindowsAuthentication } from "@/lib/connection/sqlServerAuthentication";
+import { connectionUsesPasswordlessEntra } from "@/lib/connection/entraAuthentication";
 
-type PasswordAuthenticationConfig = Pick<ConnectionConfig, "db_type" | "driver_profile" | "url_params">;
+type PasswordAuthenticationConfig = Pick<ConnectionConfig, "db_type" | "driver_profile" | "url_params" | "external_config">;
 
 function hiveServerUrlParams(urlParams?: string): Map<string, string> {
   const params = new Map<string, string>();
@@ -20,9 +21,10 @@ function hiveServerUrlParams(urlParams?: string): Map<string, string> {
 }
 
 export function connectionUsesPasswordlessAuthentication(config: PasswordAuthenticationConfig): boolean {
-  // Keep imported Windows configurations passwordless too: unsupported platforms/drivers
-  // must report the auth-mode error, not ask for an unrelated SQL login password.
+  // Keep imported Windows and Microsoft Entra configurations passwordless too:
+  // unsupported platforms/drivers must report the auth-mode error, not ask for an unrelated login password.
   if (sqlServerUsesWindowsAuthentication(config)) return true;
+  if (connectionUsesPasswordlessEntra(config)) return true;
   const profile = config.driver_profile || config.db_type;
   const isImpala = config.db_type === "impala" || profile === "impala";
   const isKyuubi = config.db_type === "kyuubi" || profile === "kyuubi";

@@ -2778,6 +2778,14 @@ pub async fn connect(url: &str, fallback_timeout: Duration) -> Result<Pool, Stri
     connect_with_max_connections(url, fallback_timeout, 10).await
 }
 
+pub async fn connect_with_entra(
+    url: &str,
+    fallback_timeout: Duration,
+    entra_ctx: &dbx_driver_support::entra::EntraRuntimeContext,
+) -> Result<Pool, String> {
+    connect_with_max_connections_and_entra(url, fallback_timeout, 10, entra_ctx).await
+}
+
 /// Creates a PostgreSQL pool with an explicit checkout bound.
 ///
 /// Session-scoped DBX pools use a single connection so temporary tables and
@@ -2787,10 +2795,32 @@ pub async fn connect_with_max_connections(
     fallback_timeout: Duration,
     max_connections: usize,
 ) -> Result<Pool, String> {
+    connect_with_max_connections_and_entra(
+        url,
+        fallback_timeout,
+        max_connections,
+        &dbx_driver_support::entra::EntraRuntimeContext::default(),
+    )
+    .await
+}
+
+pub async fn connect_with_max_connections_and_entra(
+    url: &str,
+    fallback_timeout: Duration,
+    max_connections: usize,
+    entra_ctx: &dbx_driver_support::entra::EntraRuntimeContext,
+) -> Result<Pool, String> {
     // Leave the PostgreSQL session timezone untouched. PostgreSQL owns the
     // timezone used for timestamptz text output; deriving one from DBX's host
     // would make the client's OS timezone override the server configuration.
-    connect_with_optional_local_timezone_with_max_connections(url, fallback_timeout, None, max_connections).await
+    connect_with_optional_local_timezone_with_max_connections_and_entra(
+        url,
+        fallback_timeout,
+        None,
+        max_connections,
+        entra_ctx,
+    )
+    .await
 }
 
 /// Test-only thin wrappers (the library now connects through
@@ -3037,6 +3067,64 @@ async fn pin_postgres_hostaddr(pg_config: &tokio_postgres::Config) -> tokio_post
     pg_config
 }
 
+#[derive(Clone)]
+struct EntraPostgresTokenProvider {
+    options: dbx_driver_support::entra::EntraConnectionOptions,
+    username: String,
+    password: String,
+    timeout: Duration,
+    ctx: dbx_driver_support::entra::EntraRuntimeContext,
+    latest: Arc<Mutex<Option<dbx_driver_support::entra::AcquiredEntraToken>>>,
+}
+
+impl EntraPostgresTokenProvider {
+    fn new(
+        options: dbx_driver_support::entra::EntraConnectionOptions,
+        username: String,
+        password: String,
+        timeout: Duration,
+        ctx: dbx_driver_support::entra::EntraRuntimeContext,
+    ) -> Self {
+        Self { options, username, password, timeout, ctx, latest: Arc::new(Mutex::new(None)) }
+    }
+
+    async fn acquire_initial(&self) -> Result<dbx_driver_support::entra::AcquiredEntraToken, String> {
+        let acquired = dbx_driver_support::entra::acquire_access_token(
+            dbx_driver_support::entra::EntraResource::AzurePostgres,
+            &self.options,
+            &self.username,
+            &self.password,
+            self.timeout,
+            &self.ctx,
+        )
+        .await?;
+        *self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(acquired.clone());
+        Ok(acquired)
+    }
+
+    async fn resolve_for_pool(&self) -> Option<dbx_driver_support::entra::AcquiredEntraToken> {
+        match dbx_driver_support::entra::acquire_access_token(
+            dbx_driver_support::entra::EntraResource::AzurePostgres,
+            &self.options,
+            &self.username,
+            &self.password,
+            self.timeout,
+            &self.ctx,
+        )
+        .await
+        {
+            Ok(acquired) => {
+                *self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(acquired.clone());
+                Some(acquired)
+            }
+            Err(error) => {
+                log::warn!("[postgres][entra] failed to refresh Microsoft Entra token for pooled connection: {error}");
+                self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+            }
+        }
+    }
+}
+
 struct NoticeCapturingConnect<T>
 where
     T: MakeTlsConnect<Socket> + Clone + Sync + Send + 'static,
@@ -3045,6 +3133,7 @@ where
     <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
 {
     tls: T,
+    entra: Option<EntraPostgresTokenProvider>,
 }
 
 impl<T> deadpool_postgres::Connect for NoticeCapturingConnect<T>
@@ -3061,12 +3150,23 @@ where
         Box<dyn Future<Output = Result<(tokio_postgres::Client, JoinHandle<()>), tokio_postgres::Error>> + Send + '_>,
     > {
         let tls = self.tls.clone();
+        let entra = self.entra.clone();
         let pg_config = pg_config.clone();
         Box::pin(async move {
             // Prefer the first reachable resolved address so an unreachable
             // IPv6 address cannot burn the whole connect timeout before IPv4
             // is tried (issue #10955).
-            let pg_config = pin_postgres_hostaddr(&pg_config).await;
+            let mut pg_config = pin_postgres_hostaddr(&pg_config).await;
+            if let Some(provider) = entra {
+                if let Some(acquired) = provider.resolve_for_pool().await {
+                    pg_config.password(&acquired.access_token);
+                    if pg_config.get_user().map_or(true, |user| user.trim().is_empty()) {
+                        if let Some(account_user) = acquired.account_username.as_deref() {
+                            pg_config.user(account_user);
+                        }
+                    }
+                }
+            }
             let (client, mut connection) = pg_config.connect(tls).await?;
             let ignores_binary_results =
                 connection.parameter("server_version").is_some_and(postgres_server_ignores_binary_result_format);
@@ -3217,18 +3317,36 @@ async fn connect_with_optional_local_timezone_with_max_connections(
     timezone: Option<&str>,
     max_connections: usize,
 ) -> Result<Pool, String> {
+    connect_with_optional_local_timezone_with_max_connections_and_entra(
+        url,
+        fallback_timeout,
+        timezone,
+        max_connections,
+        &dbx_driver_support::entra::EntraRuntimeContext::default(),
+    )
+    .await
+}
+
+async fn connect_with_optional_local_timezone_with_max_connections_and_entra(
+    url: &str,
+    fallback_timeout: Duration,
+    timezone: Option<&str>,
+    max_connections: usize,
+    entra_ctx: &dbx_driver_support::entra::EntraRuntimeContext,
+) -> Result<Pool, String> {
     let url_with_keepalive = inject_postgres_keepalive_params(url);
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let timeout = super::parse_connect_timeout_with_fallback(url, fallback_timeout);
 
-    let first_attempt = connect_postgres_pool_attempt(&url_with_keepalive, timeout, max_connections).await;
+    let first_attempt =
+        connect_postgres_pool_attempt(&url_with_keepalive, timeout, max_connections, entra_ctx).await;
     let (pool, client) = match first_attempt {
         Err(error) if postgres_error_should_retry_without_tls(&error) => {
             let Some(fallback_url) = postgres_ssl_fallback_url(&url_with_keepalive) else {
                 return Err(error);
             };
             log::info!("PostgreSQL TLS handshake failed in sslmode=prefer; retrying without TLS");
-            connect_postgres_pool_attempt(&fallback_url, timeout, max_connections).await?
+            connect_postgres_pool_attempt(&fallback_url, timeout, max_connections, entra_ctx).await?
         }
         result => result?,
     };
@@ -3251,11 +3369,28 @@ async fn connect_postgres_pool_attempt(
     url: &str,
     timeout: Duration,
     max_connections: usize,
+    entra_ctx: &dbx_driver_support::entra::EntraRuntimeContext,
 ) -> Result<(Pool, deadpool_postgres::Client), String> {
     let postgres_url = postgres_connection_url(url)?;
+    let initial_pg_config = tokio_postgres::Config::from_str(&postgres_url.url)
+        .map_err(|e| format!("Invalid PostgreSQL connection URL: {e}"))?;
+    let entra_provider = if let Some(entra_options) = postgres_url.entra.clone() {
+        let username = initial_pg_config.get_user().unwrap_or("").to_owned();
+        let password = initial_pg_config
+            .get_password()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap_or_default();
+        let provider = EntraPostgresTokenProvider::new(entra_options, username, password, timeout, entra_ctx.clone());
+        // Acquire the initial Entra token before starting the TCP/TLS connect deadline so
+        // interactive browser sign-in gets its full 180s window.
+        provider.acquire_initial().await?;
+        Some(provider)
+    } else {
+        None
+    };
+
     super::with_connection_timeout("PostgreSQL", timeout, async {
-        let pg_config = tokio_postgres::Config::from_str(&postgres_url.url)
-            .map_err(|e| format!("Invalid PostgreSQL connection URL: {e}"))?;
+        let pg_config = initial_pg_config;
 
         // Fast recycling only checks whether the connection is already closed
         // instead of issuing a validation query on every checkout, saving one
@@ -3271,7 +3406,11 @@ async fn connect_postgres_pool_attempt(
                 postgres_url.accepts_invalid_certs,
                 postgres_url.verifies_hostname,
             )?;
-            deadpool_postgres::Manager::from_connect(pg_config.clone(), NoticeCapturingConnect { tls }, mgr_config)
+            deadpool_postgres::Manager::from_connect(
+                pg_config.clone(),
+                NoticeCapturingConnect { tls, entra: entra_provider.clone() },
+                mgr_config,
+            )
         } else {
             let tls_config = postgres_tls_config(
                 &pg_config,
@@ -3281,7 +3420,10 @@ async fn connect_postgres_pool_attempt(
             )?;
             deadpool_postgres::Manager::from_connect(
                 pg_config.clone(),
-                NoticeCapturingConnect { tls: tokio_postgres_rustls::MakeRustlsConnect::new(tls_config) },
+                NoticeCapturingConnect {
+                    tls: tokio_postgres_rustls::MakeRustlsConnect::new(tls_config),
+                    entra: entra_provider.clone(),
+                },
                 mgr_config,
             )
         };
@@ -3502,6 +3644,7 @@ struct PostgresConnectionUrl {
     verifies_hostname: bool,
     legacy_tls: bool,
     text_encoding: Option<TextEncoding>,
+    entra: Option<dbx_driver_support::entra::EntraConnectionOptions>,
 }
 
 /// Inject TCP keepalive parameters into the PostgreSQL URL (only when the user has not explicitly specified them).
@@ -3584,6 +3727,7 @@ fn postgres_connection_url(url: &str) -> Result<PostgresConnectionUrl, String> {
             verifies_hostname: false,
             legacy_tls: false,
             text_encoding: None,
+            entra: None,
         });
     };
 
@@ -3600,6 +3744,11 @@ fn postgres_connection_url(url: &str) -> Result<PostgresConnectionUrl, String> {
     let mut timezone: Option<String> = None;
     let mut require_tls = false;
     let mut require_no_tls = false;
+    let mut entra_auth_raw: Option<String> = None;
+    let mut entra_tenant_id: Option<String> = None;
+    let mut entra_account_id: Option<String> = None;
+    let mut entra_client_id: Option<String> = None;
+    let mut explicit_sslmode_disable = false;
 
     for param in query_string.split('&') {
         if param.is_empty() {
@@ -3619,6 +3768,35 @@ fn postgres_connection_url(url: &str) -> Result<PostgresConnectionUrl, String> {
         // Match the key the same way the driver does: decode it before comparing,
         // so `%54imeZone` is recognised just like `TimeZone`.
         let key = percent_decode_str(raw_key).decode_utf8_lossy().into_owned();
+
+        if key.eq_ignore_ascii_case("authentication") || key.eq_ignore_ascii_case("entraAuth") {
+            let decoded = percent_decode_str(value).decode_utf8_lossy().trim().to_string();
+            if !decoded.is_empty() {
+                entra_auth_raw = Some(decoded);
+            }
+            continue;
+        }
+        if key.eq_ignore_ascii_case("tenantId") || key.eq_ignore_ascii_case("entraTenantId") {
+            let decoded = percent_decode_str(value).decode_utf8_lossy().trim().to_string();
+            if !decoded.is_empty() {
+                entra_tenant_id = Some(decoded);
+            }
+            continue;
+        }
+        if key.eq_ignore_ascii_case("entraAccountId") {
+            let decoded = percent_decode_str(value).decode_utf8_lossy().trim().to_string();
+            if !decoded.is_empty() {
+                entra_account_id = Some(decoded);
+            }
+            continue;
+        }
+        if key.eq_ignore_ascii_case("entraClientId") || key.eq_ignore_ascii_case("clientId") {
+            let decoded = percent_decode_str(value).decode_utf8_lossy().trim().to_string();
+            if !decoded.is_empty() {
+                entra_client_id = Some(decoded);
+            }
+            continue;
+        }
 
         if key.eq_ignore_ascii_case("timezone") || key.eq_ignore_ascii_case("time_zone") {
             // Same translation the dbx-types normaliser applies, so a direct call
@@ -3712,7 +3890,11 @@ fn postgres_connection_url(url: &str) -> Result<PostgresConnectionUrl, String> {
                     require_tls = true;
                     kept_params.push(param.to_string());
                 }
-                "disable" | "allow" | "prefer" => {
+                "disable" => {
+                    explicit_sslmode_disable = true;
+                    kept_params.push(param.to_string());
+                }
+                "allow" | "prefer" => {
                     kept_params.push(param.to_string());
                 }
                 _ => kept_params.push(param.to_string()),
@@ -3722,6 +3904,27 @@ fn postgres_connection_url(url: &str) -> Result<PostgresConnectionUrl, String> {
         } else {
             kept_params.push(param.to_string());
         }
+    }
+
+    let entra = match entra_auth_raw.as_deref() {
+        Some(raw) => dbx_driver_support::entra::EntraAuthMode::parse_param(raw)?.map(|mode| {
+            dbx_driver_support::entra::EntraConnectionOptions {
+                mode,
+                tenant_id: entra_tenant_id,
+                account_id: entra_account_id,
+                client_id: entra_client_id,
+            }
+        }),
+        None => None,
+    };
+    if entra.is_some() {
+        if explicit_sslmode_disable || (require_no_tls && !require_tls) {
+            return Err(
+                "Microsoft Entra authentication for PostgreSQL requires TLS encryption (`sslmode=require`, `verify-ca`, or `verify-full`)."
+                    .to_string(),
+            );
+        }
+        require_tls = true;
     }
 
     let mut sslmode_count = 0usize;
@@ -3796,6 +3999,7 @@ fn postgres_connection_url(url: &str) -> Result<PostgresConnectionUrl, String> {
         verifies_hostname,
         legacy_tls,
         text_encoding,
+        entra,
     })
 }
 

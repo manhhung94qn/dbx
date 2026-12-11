@@ -99,6 +99,28 @@ export function connectionParameterCatalog(context: ConnectionParameterContext):
       ];
     }
     case "postgres":
+      return [
+        ...POSTGRES_PARAMETERS,
+        param(
+          "authentication",
+          "enum",
+          "Microsoft Entra ID authentication for Azure Database for PostgreSQL. Acquires and refreshes JWT access tokens automatically over TLS.",
+          "Azure Database for PostgreSQL 的 Microsoft Entra ID 身份验证，通过 TLS 自动获取并刷新 JWT 访问令牌。",
+          {
+            choices: [
+              "Password",
+              "ActiveDirectoryInteractive",
+              "ActiveDirectoryDefault",
+              "ActiveDirectoryDeviceCode",
+              "ActiveDirectoryServicePrincipal",
+            ],
+            defaultValue: "Password",
+          },
+        ),
+        param("tenantId", "string", "Optional Microsoft Entra tenant ID (directory ID) for multi-tenant or B2B guest sign-in.", "可选的 Microsoft Entra 租户 ID（用于多租户或 B2B 来宾登录）。"),
+        param("entraAccountId", "string", "Saved Microsoft Account ID managed by DBX Microsoft Account Manager.", "由 DBX Microsoft 账号管理器保存的账号 ID。"),
+        param("entraClientId", "string", "Optional custom Microsoft Entra App Registration client ID.", "可选的自定义 Microsoft Entra 应用客户端 ID。"),
+      ];
     case "redshift":
       return [...POSTGRES_PARAMETERS];
     case "oracle":
@@ -111,13 +133,46 @@ export function connectionParameterCatalog(context: ConnectionParameterContext):
             param(
               "authentication",
               "enum",
-              "Sign-in method. ActiveDirectoryInteractive signs in to Microsoft Entra in the browser: with a user name you must sign in as that account; without one, the browser asks which account to use on every connection. ActiveDirectoryDefault uses the account currently signed in to the Azure CLI (az login) or Azure Developer CLI (azd auth login). The password is ignored for both.",
-              "登录方式。ActiveDirectoryInteractive 在浏览器中登录 Microsoft Entra（填写的用户名会预填为账号）；ActiveDirectoryDefault 使用 Azure CLI（az login）或 Azure Developer CLI（azd auth login）中已登录的账号。两者都会忽略密码。",
-              { choices: ["SqlPassword", "ActiveDirectoryInteractive", "ActiveDirectoryDefault"], defaultValue: "SqlPassword" },
+              "Sign-in method. ActiveDirectoryInteractive signs in to Microsoft Entra in the browser (or reuses a saved Microsoft account). ActiveDirectoryDefault uses Azure CLI (az login) or Azure Developer CLI. ActiveDirectoryDeviceCode uses a saved device-code Microsoft account. ActiveDirectoryServicePrincipal uses client credentials.",
+              "登录方式。ActiveDirectoryInteractive 通过浏览器或已保存的 Microsoft 账号登录；ActiveDirectoryDefault 使用 Azure CLI（az login）或 azd；ActiveDirectoryDeviceCode 使用设备代码账号；ActiveDirectoryServicePrincipal 使用服务主体凭据。",
+              {
+                choices: [
+                  "SqlPassword",
+                  "ActiveDirectoryInteractive",
+                  "ActiveDirectoryDefault",
+                  "ActiveDirectoryDeviceCode",
+                  "ActiveDirectoryServicePrincipal",
+                ],
+                defaultValue: "SqlPassword",
+              },
             ),
+            param("tenantId", "string", "Optional Microsoft Entra tenant ID (directory ID) for multi-tenant or B2B guest sign-in.", "可选的 Microsoft Entra 租户 ID（用于多租户或 B2B 来宾登录）。"),
+            param("entraAccountId", "string", "Saved Microsoft Account ID managed by DBX Microsoft Account Manager.", "由 DBX Microsoft 账号管理器保存的账号 ID。"),
+            param("entraClientId", "string", "Optional custom Microsoft Entra App Registration client ID.", "可选的自定义 Microsoft Entra 应用客户端 ID。"),
           ];
     case "redis":
-      return [param("insecure", "boolean", "Disable verification of the TLS certificate.", "禁用 TLS 证书验证。", { aliases: ["tls_insecure", "accept_invalid_certs"], managedBy: "tls" })];
+      return [
+        param("insecure", "boolean", "Disable verification of the TLS certificate.", "禁用 TLS 证书验证。", { aliases: ["tls_insecure", "accept_invalid_certs"], managedBy: "tls" }),
+        param(
+          "authentication",
+          "enum",
+          "Microsoft Entra ID authentication for Azure Cache for Redis / Azure Managed Redis. Uses the token's Object ID (oid) as ACL username and JWT as password over TLS.",
+          "Azure Cache for Redis / Azure Managed Redis 的 Microsoft Entra ID 身份验证，自动提取 JWT 中的 Object ID 作为 ACL 用户名并通过 TLS 使用令牌作为密码。",
+          {
+            choices: [
+              "Password",
+              "ActiveDirectoryInteractive",
+              "ActiveDirectoryDefault",
+              "ActiveDirectoryDeviceCode",
+              "ActiveDirectoryServicePrincipal",
+            ],
+            defaultValue: "Password",
+          },
+        ),
+        param("tenantId", "string", "Optional Microsoft Entra tenant ID (directory ID).", "可选的 Microsoft Entra 租户 ID。"),
+        param("entraAccountId", "string", "Saved Microsoft Account ID managed by DBX Microsoft Account Manager.", "由 DBX Microsoft 账号管理器保存的账号 ID。"),
+        param("entraClientId", "string", "Optional custom Microsoft Entra App Registration client ID.", "可选的自定义 Microsoft Entra 应用客户端 ID。"),
+      ];
     case "sqlite":
       return [param("sqlite_extension", "file", "An explicitly configured SQLite extension to load.", "明确指定要加载的 SQLite 扩展。", { repeatable: true })];
     default:

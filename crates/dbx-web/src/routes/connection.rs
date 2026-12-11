@@ -1470,6 +1470,129 @@ pub async fn salesforce_current_user(
     state.app.salesforce_current_user(&q.connection_id).await.map(Json).map_err(AppError::from)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntraInteractiveSignInRequest {
+    pub tenant_id: Option<String>,
+    pub client_id: Option<String>,
+    pub login_hint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntraDeviceCodeStartRequest {
+    pub tenant_id: Option<String>,
+    pub client_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntraDeviceCodePollRequest {
+    pub tenant_id: String,
+    pub client_id: String,
+    pub device_code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntraServicePrincipalRequest {
+    pub tenant_id: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntraAccountIdRequest {
+    pub account_id: String,
+}
+
+pub async fn entra_list_accounts(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<Vec<dbx_core::entra::EntraAccountPublic>>, AppError> {
+    let vault = state.app.entra_vault().await;
+    Ok(Json(vault.list_accounts().await))
+}
+
+pub async fn entra_sign_in_interactive(
+    State(_state): State<Arc<WebState>>,
+    Json(_body): Json<EntraInteractiveSignInRequest>,
+) -> Result<Json<dbx_core::entra::EntraAccountPublic>, AppError> {
+    Err(AppError::from(
+        "Interactive browser sign-in is only available in the desktop app. Use Device Code or Service Principal instead."
+            .to_string(),
+    ))
+}
+
+pub async fn entra_device_code_start(
+    State(_state): State<Arc<WebState>>,
+    Json(body): Json<EntraDeviceCodeStartRequest>,
+) -> Result<Json<dbx_core::entra::EntraDeviceCodeStart>, AppError> {
+    dbx_core::entra::start_device_code_sign_in(
+        body.tenant_id.as_deref(),
+        body.client_id.as_deref(),
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .map(Json)
+    .map_err(AppError::from)
+}
+
+pub async fn entra_device_code_poll(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<EntraDeviceCodePollRequest>,
+) -> Result<Json<dbx_core::entra::EntraDeviceCodePollResult>, AppError> {
+    let vault = state.app.entra_vault().await;
+    dbx_core::entra::poll_device_code_sign_in(
+        &vault,
+        &body.tenant_id,
+        &body.client_id,
+        &body.device_code,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .map(Json)
+    .map_err(AppError::from)
+}
+
+pub async fn entra_add_service_principal(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<EntraServicePrincipalRequest>,
+) -> Result<Json<dbx_core::entra::EntraAccountPublic>, AppError> {
+    let vault = state.app.entra_vault().await;
+    dbx_core::entra::add_service_principal_account(
+        &vault,
+        &body.tenant_id,
+        &body.client_id,
+        &body.client_secret,
+        body.display_name.as_deref(),
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .map(Json)
+    .map_err(AppError::from)
+}
+
+pub async fn entra_refresh_account_tenants(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<EntraAccountIdRequest>,
+) -> Result<Json<dbx_core::entra::EntraAccountPublic>, AppError> {
+    let vault = state.app.entra_vault().await;
+    dbx_core::entra::refresh_account_tenants(&vault, &body.account_id, std::time::Duration::from_secs(30))
+        .await
+        .map(Json)
+        .map_err(AppError::from)
+}
+
+pub async fn entra_remove_account(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<EntraAccountIdRequest>,
+) -> Result<Json<bool>, AppError> {
+    let vault = state.app.entra_vault().await;
+    vault.remove_account(&body.account_id).await.map(Json).map_err(AppError::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

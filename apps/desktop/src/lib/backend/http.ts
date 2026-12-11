@@ -18,6 +18,7 @@ import type { PlDebugBootstrap, PlDebugSessionRef, PlDebugStartIntent, PlDebugOp
 import type { PlDebugInspectRequest, PlDebugInspectResult, PlDebugCompileIntent, PlDebugCompileRef, PlDebugCompileReceipt } from "@/lib/debug/plDebugProtocol";
 import type { SqlStatementSyntaxDialect } from "@/lib/sql/sqlParameters";
 import type { PluginHostObservationEvent, PluginHostObservationGap } from "@/types/pluginObservation";
+import type { EntraAccountPublic, EntraDeviceCodePollResult, EntraDeviceCodeStart } from "@/lib/connection/entraAuthentication";
 
 export function plDebugBootstrap(): Promise<PlDebugBootstrap> {
   return post("/api/pl-debug/bootstrap", {});
@@ -607,6 +608,46 @@ export async function salesforceOauthPasswordLogin(params: SalesforceOAuthAuthor
 /** Identity of the user an established Salesforce connection is authenticated as (cached backend-side). */
 export async function salesforceCurrentUser(connectionId: string): Promise<SalesforceCurrentUser> {
   return get(`/api/salesforce/current-user?${qs({ connection_id: connectionId })}`);
+}
+
+export async function entraListAccounts(): Promise<EntraAccountPublic[]> {
+  return get("/api/entra/accounts");
+}
+
+export async function entraSignInInteractive(params?: { tenantId?: string; clientId?: string; loginHint?: string }): Promise<EntraAccountPublic> {
+  return post("/api/entra/sign-in-interactive", {
+    tenantId: params?.tenantId || null,
+    clientId: params?.clientId || null,
+    loginHint: params?.loginHint || null,
+  });
+}
+
+export async function entraDeviceCodeStart(params?: { tenantId?: string; clientId?: string }): Promise<EntraDeviceCodeStart> {
+  return post("/api/entra/device-code/start", {
+    tenantId: params?.tenantId || null,
+    clientId: params?.clientId || null,
+  });
+}
+
+export async function entraDeviceCodePoll(params: { tenantId: string; clientId: string; deviceCode: string }): Promise<EntraDeviceCodePollResult> {
+  return post("/api/entra/device-code/poll", params);
+}
+
+export async function entraAddServicePrincipal(params: { tenantId: string; clientId: string; clientSecret: string; displayName?: string }): Promise<EntraAccountPublic> {
+  return post("/api/entra/service-principal", {
+    tenantId: params.tenantId,
+    clientId: params.clientId,
+    clientSecret: params.clientSecret,
+    displayName: params.displayName || null,
+  });
+}
+
+export async function entraRefreshAccountTenants(accountId: string): Promise<EntraAccountPublic> {
+  return post("/api/entra/accounts/refresh-tenants", { accountId });
+}
+
+export async function entraRemoveAccount(accountId: string): Promise<boolean> {
+  return post("/api/entra/accounts/remove", { accountId });
 }
 
 export async function connectDb(config: ConnectionConfig, clientAttempt?: number): Promise<string> {
