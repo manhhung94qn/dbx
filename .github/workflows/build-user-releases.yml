@@ -68,6 +68,12 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Install NASM (required by aws-lc-sys on Windows)
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          Add-Content $env:GITHUB_PATH "C:\Program Files\NASM"
+
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
